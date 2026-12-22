@@ -29,6 +29,12 @@ python3 -m http.server -d color_light/web 8000   # then open http://localhost:80
 - Connect shows the browser's device picker, filtered to names starting with `led_light` / the
   light's service. The title then shows which figure is connected (`led_light_duck` → *Duck light*).
 - On connect it reads the current settings from the light.
+- On/off switch and sleep timer (15 min, 30 min, 1 h, 2 h, or any number of minutes up to
+  1092, about 18 h): the light fades out over the last
+  minute and turns off. While a timer runs the card shows when the light turns off, with a
+  *Cancel* button. Starting a timer, or changing anything else, also turns the light on (the
+  firmware does this; the app mirrors it). The app keeps counting down while disconnected and
+  shows the light off once the timer has run out.
 - Modes: rainbow, fixed, pulsating, candle, fade and twinkle. In fade mode the color card has
   *First* / *Second* buttons to choose which of the two colors the swatches and picker change.
 - Picking a color while in rainbow mode switches the light to fixed (the color isn't shown in rainbow).
@@ -36,10 +42,10 @@ python3 -m http.server -d color_light/web 8000   # then open http://localhost:80
   and twinkle modes).
   Speed goes from 0.25× to 4× on a log scale. The brightness slider is quadratic so it has finer
   steps when dim. 100 % brightness is the safe maximum for the figure (see the firmware README).
-- Lights with older firmware don't have these settings: the sliders and the candle, fade and
-  twinkle modes are hidden and the rest works.
-- Writes are sent one at a time; while dragging the color picker or a slider only the latest
-  value is sent.
+- Lights with older firmware don't have these settings: the sliders, the candle, fade and
+  twinkle modes and the on/off and sleep timer card are hidden and the rest works.
+- Writes are sent one at a time, in the order of the last changes; while dragging the color
+  picker or a slider only the latest value is sent.
 - The light drops connections after 2 minutes without changes (so a forgotten tab can't lock other
   phones out). The app then shows *Standby* and keeps its controls: the next change, or coming
   back to the page, reconnects and sends it. It never reconnects on its own otherwise, so a page

@@ -77,6 +77,8 @@ at the top of [`src/main.rs`](src/main.rs) set their boot values and limits:
 - `TWINKLE_MIN`, `TWINKLE_MS`, `TWINKLE_GAP_MS`: twinkle background level, length of one twinkle
   and average wait between twinkles of an LED.
 - `CANDLE_*`: how deep and how often the candle flickers.
+- `TIMER_FADE_MS`: the sleep timer fades the light out over its last minute.
+- `POWER_FADE_MS`: turning the light on or off fades over half a second.
 - `IDLE_DISCONNECT`: a connection with no writes for this long is dropped (2 min).
 
 **Brightness limit.** Brightness is a percentage of the most the power budget allows for the
@@ -116,6 +118,8 @@ Service UUID: `937312e0-2354-11eb-9f10-fbc30a62cf38`
 | Pulse speed   | `9d7312e0-2354-11eb-9f10-fbc30a62cf38` | u16 LE, % of normal speed | 10-1000 | 100 |
 | Fade speed    | `9f7312e0-2354-11eb-9f10-fbc30a62cf38` | u16 LE, % of normal speed | 10-1000 | 100 |
 | Twinkle speed | `a07312e0-2354-11eb-9f10-fbc30a62cf38` | u16 LE, % of normal speed | 10-1000 | 100 |
+| Power         | `a17312e0-2354-11eb-9f10-fbc30a62cf38` | u8: `1` on, `0` off | 0-1 | `1` |
+| Sleep timer   | `a27312e0-2354-11eb-9f10-fbc30a62cf38` | u16 LE, seconds until the light turns off (0 = no timer) | 0-65535 | 0 |
 
 Modes:
 
@@ -132,7 +136,12 @@ Modes:
 - u16 values are little-endian: write `C800` for 200, `6801` for 360.
 - The service and the Mode characteristic share a UUID. This is kept from the first firmware
   so existing clients keep working.
-- Nothing is saved across reboots.
+- Nothing is saved across reboots. The light always boots on, with no sleep timer.
+- **Power and sleep timer.** Writing a time to Sleep timer turns the light on and off again
+  that many seconds later, fading out over the last minute (all of it if shorter). Writing `0`
+  cancels it, turning the light off cancels it too, and reading it returns the seconds left
+  (rounded up). Writing any other setting (mode, colors, brightness, speeds, width) turns the
+  light on and leaves the timer running. Power reads `0` once the timer has run out.
 - The Color is used by every mode but rainbow; the Second color only by fade.
 - Only one central can be connected at a time, so a connection with no writes for 2 minutes
   (`IDLE_DISCONNECT`) is dropped and the light advertises again. A forgotten client, like a
@@ -149,6 +158,8 @@ generic BLE app such as nRF Connect works too:
 1. Scan and connect to `led_light_dinosaur` (or the figure's name).
 2. Open the service `937312e0-…`.
 3. Write `02` to Mode for pulsating, then `00FF00` to Color for green.
+4. Write `3C00` (60) to Sleep timer: the light fades out over the next minute and turns off.
+   Write `00` to Power to turn it off at once, `01` to turn it back on.
 
 ## Implementation notes
 

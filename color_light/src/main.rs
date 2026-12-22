@@ -6,6 +6,7 @@
 //! - `color` characteristic (3 bytes RGB, read/write): color used by every mode but rainbow
 //! - `color2`, `brightness` and speed characteristics (read/write), see `LightService` and the
 //!   README
+//! - `power` and `timer` characteristics: turn the light off now, or after a while (sleep timer)
 //! - a connection with no writes for `IDLE_DISCONNECT` is dropped
 //!
 //! The LED count and name are chosen per figure with a cargo feature (see `Cargo.toml`).
@@ -138,6 +139,10 @@ const CANDLE_LED_HOLD: RangeInclusive<u32> = ms_to_frames(60)..=ms_to_frames(300
 const SPEED_DEFAULT: u16 = 100;
 /// Accepted speeds. The upper bound also keeps `cycle_fraction` from overflowing.
 const SPEED_RANGE: RangeInclusive<u16> = 10..=1000;
+/// Turning the light on or off fades over this long.
+const POWER_FADE_MS: u64 = 500;
+/// The sleep timer fades the light out over its last minute (all of it if it is shorter).
+const TIMER_FADE_MS: u64 = 60_000;
 /// Time between LED frames. Kept short (200 Hz) so temporal dithering is not visible.
 const FRAME_MS: u64 = 5;
 
@@ -231,7 +236,76 @@ fn update_settings(f: impl FnOnce(&mut Settings)) {
         cell.set(s);
         s
     });
+    // Changing how the light looks turns it on (the sleep timer keeps running).
+    update_power(Instant::now(), |p| p.on = true);
     info!("[gatt] {s:?}");
+}
+
+/// On/off and the sleep timer. Kept apart from `Settings`: the light always boots on, with no
+/// timer.
+#[derive(Clone, Copy)]
+struct Power {
+    on: bool,
+    /// When the sleep timer turns the light off, `None` without a timer. Always `None` while off.
+    off_at: Option<Instant>,
+}
+
+static POWER: Mutex<CriticalSectionRawMutex, Cell<Power>> =
+    Mutex::new(Cell::new(Power { on: true, off_at: None }));
+
+/// Change the power state at `now`. A sleep timer that has run out turns the light off first.
+fn update_power(now: Instant, f: impl FnOnce(&mut Power)) -> Power {
+    let (p, ran_out) = POWER.lock(|cell| {
+        let mut p = cell.get();
+        let ran_out = p.off_at.is_some_and(|t| t <= now);
+        if ran_out {
+            p = Power { on: false, off_at: None };
+        }
+        f(&mut p);
+        cell.set(p);
+        (p, ran_out)
+    });
+    if ran_out {
+        info!("[power] sleep timer ran out, light off");
+    }
+    p
+}
+
+/// Power state at `now`.
+fn power(now: Instant) -> Power {
+    update_power(now, |_| ())
+}
+
+/// Turn the light on or off. Turning it off cancels the sleep timer.
+fn set_power(on: bool) {
+    update_power(Instant::now(), |p| {
+        p.on = on;
+        if !on {
+            p.off_at = None;
+        }
+    });
+    info!("[gatt] light {}", if on { "on" } else { "off" });
+}
+
+/// Start the sleep timer: the light turns on now and off in `secs`. 0 cancels the timer.
+fn set_timer(secs: u16) {
+    let now = Instant::now();
+    update_power(now, |p| {
+        if secs == 0 {
+            p.off_at = None;
+        } else {
+            *p = Power { on: true, off_at: Some(now + Duration::from_secs(secs.into())) };
+        }
+    });
+    info!("[gatt] sleep timer {secs} s");
+}
+
+/// Seconds left on the sleep timer, rounded up. 0 without a timer.
+fn timer_left_secs(p: Power, now: Instant) -> u16 {
+    p.off_at.map_or(0, |t| {
+        let ms = t.saturating_duration_since(now).as_millis();
+        ms.div_ceil(1000).min(u16::MAX.into()) as u16
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -307,6 +381,14 @@ struct LightService {
     #[descriptor(uuid = descriptors::CHARACTERISTIC_USER_DESCRIPTION, read, value = "Twinkle Speed (%)")]
     #[characteristic(uuid = "a07312e0-2354-11eb-9f10-fbc30a62cf38", read, write, value = SPEED_DEFAULT)]
     twinkle_speed: u16,
+    /// 1 = on, 0 = off. Read value refreshed on every read, see `gatt_events`.
+    #[descriptor(uuid = descriptors::CHARACTERISTIC_USER_DESCRIPTION, read, value = "Power")]
+    #[characteristic(uuid = "a17312e0-2354-11eb-9f10-fbc30a62cf38", read, write, value = 1)]
+    power: u8,
+    /// Seconds until the light turns off, 0 = no timer. Read value refreshed on every read.
+    #[descriptor(uuid = descriptors::CHARACTERISTIC_USER_DESCRIPTION, read, value = "Sleep Timer (s)")]
+    #[characteristic(uuid = "a27312e0-2354-11eb-9f10-fbc30a62cf38", read, write, value = 0)]
+    timer: u16,
 }
 
 async fn ble_run<C: Controller>(controller: C) -> ! {
@@ -415,9 +497,9 @@ fn in_range<T: PartialOrd>(range: RangeInclusive<T>) -> impl FnOnce(T) -> Result
     move |v| range.contains(&v).then_some(v).ok_or(AttErrorCode::VALUE_NOT_ALLOWED)
 }
 
-/// Handle GATT requests until the central disconnects. Valid writes update `SETTINGS` and are
-/// stored by the server (so reads return them); invalid ones are rejected and change nothing.
-/// The connection is dropped after `IDLE_DISCONNECT` without writes.
+/// Handle GATT requests until the central disconnects. Valid writes update `SETTINGS` or `POWER`
+/// and are stored by the server (so reads return them); invalid ones are rejected and change
+/// nothing. The connection is dropped after `IDLE_DISCONNECT` without writes.
 async fn gatt_events<P: PacketPool>(server: &Server<'_>, conn: &GattConnection<'_, '_, P>) {
     let light = &server.light;
     let mut last_write = Instant::now();
@@ -468,6 +550,10 @@ async fn gatt_events<P: PacketPool>(server: &Server<'_>, conn: &GattConnection<'
                     written(&w, &light.twinkle_speed)
                         .and_then(in_range(SPEED_RANGE))
                         .map(|v| update_settings(|s| s.twinkle_speed = v))
+                } else if h == light.power.handle {
+                    written(&w, &light.power).and_then(in_range(0..=1)).map(|v| set_power(v == 1))
+                } else if h == light.timer.handle {
+                    written(&w, &light.timer).map(set_timer)
                 } else {
                     Ok(()) // not ours: let the server validate it
                 };
@@ -478,6 +564,21 @@ async fn gatt_events<P: PacketPool>(server: &Server<'_>, conn: &GattConnection<'
                         w.reject(code)
                     }
                 }
+            }
+            GattConnectionEvent::Gatt { event: GattEvent::Read(r) } => {
+                // Power and timer change by themselves (the timer counts down and runs out), so
+                // the stored values are refreshed before they are read.
+                if r.handle() == light.power.handle || r.handle() == light.timer.handle {
+                    let now = Instant::now();
+                    let p = power(now);
+                    let refreshed = server
+                        .set(&light.power, &(p.on as u8))
+                        .and_then(|()| server.set(&light.timer, &timer_left_secs(p, now)));
+                    if let Err(e) = refreshed {
+                        warn!("[gatt] can't refresh power state: {e:?}");
+                    }
+                }
+                r.accept()
             }
             GattConnectionEvent::Gatt { event } => event.accept(),
             _ => continue,
@@ -655,6 +756,26 @@ fn level(v: u8) -> u32 {
     (v as u32) << 8
 }
 
+/// Output level (8.8 fixed point) for the power state at `now`: full while on, 0 while off, and
+/// going down to 0 over the last `TIMER_FADE_MS` of the sleep timer.
+fn power_target(p: Power, now: Instant) -> u16 {
+    match p {
+        Power { on: false, .. } => 0,
+        Power { off_at: None, .. } => FULL,
+        Power { off_at: Some(t), .. } => {
+            let left_ms = t.saturating_duration_since(now).as_millis().min(TIMER_FADE_MS);
+            (FULL as u64 * left_ms / TIMER_FADE_MS) as u16
+        }
+    }
+}
+
+/// `level` moved towards `target` by at most the part of a `POWER_FADE_MS` fade that passes in
+/// `elapsed_us`. Both are 8.8 fixed-point levels.
+fn ease(level: u16, target: u16, elapsed_us: u64) -> u16 {
+    let step = (FULL as u64 * elapsed_us / (POWER_FADE_MS * 1000)).min(FULL as u64) as u16;
+    if target > level { level + step.min(target - level) } else { level - step.min(level - target) }
+}
+
 /// Turn the colors into the bytes sent to the LEDs.
 ///
 /// The brightness `scale` (1/65536 of full output) is applied with 8 fractional bits; the
@@ -709,6 +830,9 @@ async fn led_task(rmt: RMT<'static>, pin: GPIO33<'static>) {
     // Phase of each LED's twinkle, `None` while it waits for the next one.
     let mut stars = [None::<u32>; LED_NUM];
     let mut rng = Rng(0x9e37_79b9);
+    // Output level (8.8 fixed point), eased towards what the power state asks for so the light
+    // fades when turned on or off. Starts dark: the light also fades in at boot.
+    let mut output = 0u16;
     let mut last = Instant::now();
     let mut ticker = Ticker::every(Duration::from_millis(FRAME_MS));
 
@@ -717,6 +841,7 @@ async fn led_task(rmt: RMT<'static>, pin: GPIO33<'static>) {
         let now = Instant::now();
         let elapsed_us = (now - last).as_micros();
         last = now;
+        output = ease(output, power_target(power(now), now), elapsed_us);
         let color = linear(rgb16(s.color));
 
         match s.mode {
@@ -774,7 +899,9 @@ async fn led_task(rmt: RMT<'static>, pin: GPIO33<'static>) {
             }
         }
 
+        // The output level is dimmed like a color channel (gamma), so fades look even.
         let scale = BRIGHTNESS_MAX_SCALE * s.brightness as u32 / 100;
+        let scale = (scale as u64 * gamma_level(output) as u64 / 65535) as u32;
         let frame = render(&base, scale, &mut dither);
         if let Err(e) = led_strip.write(frame).await {
             warn!("[led] write error: {e:?}");
