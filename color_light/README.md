@@ -80,6 +80,7 @@ at the top of [`src/main.rs`](src/main.rs) set their boot values and limits:
 - `TIMER_FADE_MS`: the sleep timer fades the light out over its last minute.
 - `POWER_FADE_MS`: turning the light on or off fades over half a second.
 - `IDLE_DISCONNECT`: a connection with no writes for this long is dropped (2 min).
+- `SAVE_DELAY`: the settings are saved once they haven't changed for this long (1 h).
 
 **Brightness limit.** Brightness is a percentage of the most the power budget allows for the
 figure, so 100 % is safe on every figure. The budget is `LED_BUDGET_MA = 350` (500 mA from USB
@@ -107,7 +108,7 @@ service. Writes with an invalid value are rejected with an ATT error.
 
 Service UUID: `937312e0-2354-11eb-9f10-fbc30a62cf38`
 
-| Characteristic | UUID | Format | Range | Boot |
+| Characteristic | UUID | Format | Range | Default |
 |---|---|---|---|---|
 | Mode          | `937312e0-2354-11eb-9f10-fbc30a62cf38` | u8: `0` rainbow, `1` fixed, `2` pulsating, `3` candle, `4` fade, `5` twinkle | 0-5 | `0` |
 | Color         | `987312e0-2354-11eb-9f10-fbc30a62cf38` | 3 bytes `R G B` | 0-255 each | `FF 00 00` |
@@ -136,7 +137,10 @@ Modes:
 - u16 values are little-endian: write `C800` for 200, `6801` for 360.
 - The service and the Mode characteristic share a UUID. This is kept from the first firmware
   so existing clients keep working.
-- Nothing is saved across reboots. The light always boots on, with no sleep timer.
+- **Saved settings.** Once no setting has changed for an hour (`SAVE_DELAY`), the settings are
+  saved to flash and used at the next boot; until the first save the light boots with the defaults
+  above. Unplugging it sooner loses the changes. Power and the sleep timer are not saved: the light
+  always boots on, with no timer.
 - **Power and sleep timer.** Writing a time to Sleep timer turns the light on and off again
   that many seconds later, fading out over the last minute (all of it if shorter). Writing `0`
   cancels it, turning the light off cancels it too, and reading it returns the seconds left
@@ -174,10 +178,25 @@ generic BLE app such as nRF Connect works too:
   `esp-rom-sys` includes them; the build will fail with `undefined reference to ld_iscan_evt_start_cbk`
   if they are still needed.
 
+### Saved settings
+
+[`src/storage.rs`](src/storage.rs) appends a 32-byte record with a checksum to the first two sectors
+(8 KB) of the NVS partition, which this firmware doesn't use for anything else. A sector is erased
+only every 128 saves, and never the one with the latest record, so losing power while saving can't
+lose the previous settings. The LED task stops between two frames while flash is written, because
+interrupts are off and it could not feed the RMT.
+
+To go back to the defaults, erase them:
+
+```sh
+espflash erase-region 0x9000 0x2000
+```
+
 ## Layout
 
 ```
-src/main.rs             firmware: setup, BLE GATT server, LED task
+src/main.rs             firmware: setup, BLE GATT server, LED task, saved settings
+src/storage.rs          keeps the saved settings in flash
 ld/esp32_rom_bt_fix.x   missing ESP32 ROM symbols (see above)
 build.rs                adds the linker script above
 .cargo/config.toml      target, linker flags, flash runner, log level

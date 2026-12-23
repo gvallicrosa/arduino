@@ -8,20 +8,30 @@
 //!   README
 //! - `power` and `timer` characteristics: turn the light off now, or after a while (sleep timer)
 //! - a connection with no writes for `IDLE_DISCONNECT` is dropped
+//! - the settings are saved to flash once they haven't changed for `SAVE_DELAY`
 //!
 //! The LED count and name are chosen per figure with a cargo feature (see `Cargo.toml`).
 
 #![no_std]
 #![no_main]
 
-use core::{cell::Cell, ops::RangeInclusive};
+mod storage;
+
+use core::{
+    cell::Cell,
+    ops::RangeInclusive,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use embassy_executor::Spawner;
 use embassy_futures::{
     join::join,
     select::{Either, select},
 };
-use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex};
+use embassy_sync::{
+    blocking_mutex::{Mutex, raw::CriticalSectionRawMutex},
+    signal::Signal,
+};
 use embassy_time::{Duration, Instant, Ticker, Timer};
 use esp_alloc as _;
 use esp_backtrace as _;
@@ -29,10 +39,12 @@ use esp_hal::{
     Async, clock::CpuClock, efuse, interrupt::Priority, rmt::Rmt, time::Rate,
     timer::timg::TimerGroup,
 };
-use esp_hal::peripherals::{GPIO33, RMT};
+use esp_bootloader_esp_idf::partitions;
+use esp_hal::peripherals::{FLASH, GPIO33, RMT};
 use esp_rtos::embassy::InterruptExecutor;
 use static_cell::StaticCell;
 use esp_hal_smartled::{RmtSmartLeds, WS2812B_TIMING, buffer_size, color_order};
+use esp_storage::{FlashStorage, FlashStorageError};
 use esp_radio::ble::controller::BleConnector;
 use log::{error, info, warn};
 use smart_leds::{RGB8, SmartLedsWriteAsync};
@@ -160,19 +172,21 @@ const INITIAL_COLOR2: [u8; 3] = [0, 0, 255];
 /// A connection with no writes for this long is dropped. Only one central can be connected at a
 /// time, so this keeps a forgotten client (e.g. a browser tab left open) from locking others out.
 const IDLE_DISCONNECT: Duration = Duration::from_secs(120);
+/// The settings are saved, to be used at the next boot, once they haven't changed for this long.
+const SAVE_DELAY: Duration = Duration::from_secs(60 * 60);
 
 // ---------------------------------------------------------------------------
 // Shared state between BLE and the LED task
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
-    Rainbow,
-    Fixed,
-    Pulsating,
-    Candle,
-    Fade,
-    Twinkle,
+    Rainbow = 0,
+    Fixed = 1,
+    Pulsating = 2,
+    Candle = 3,
+    Fade = 4,
+    Twinkle = 5,
 }
 
 impl Mode {
@@ -191,7 +205,7 @@ impl Mode {
 
 /// Everything the BLE client can change. Written by the GATT handler, read by the LED task
 /// every frame.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Settings {
     mode: Mode,
     /// Used by every mode but rainbow.
@@ -212,11 +226,59 @@ struct Settings {
     twinkle_speed: u16,
 }
 
+impl Settings {
+    /// First byte of the saved settings. Change it if the layout changes in a way that makes older
+    /// saves unreadable.
+    const FORMAT: u8 = 1;
+
+    /// The settings as saved to flash.
+    fn to_bytes(self) -> [u8; storage::PAYLOAD] {
+        let (c, c2) = (self.color, self.color2);
+        let mut b = [0; storage::PAYLOAD];
+        b[..9].copy_from_slice(&[
+            Self::FORMAT, self.mode as u8, c.r, c.g, c.b, c2.r, c2.g, c2.b, self.brightness,
+        ]);
+        let numbers = [
+            self.rainbow_speed, self.rainbow_span, self.pulse_speed, self.fade_speed,
+            self.twinkle_speed,
+        ];
+        for (b, n) in b[9..].chunks_exact_mut(2).zip(numbers) {
+            b.copy_from_slice(&n.to_le_bytes());
+        }
+        b
+    }
+
+    /// Settings read from flash, `None` if they are not valid for this firmware.
+    fn from_bytes(b: &[u8; storage::PAYLOAD]) -> Option<Self> {
+        let number = |i: usize| u16::from_le_bytes([b[9 + 2 * i], b[10 + 2 * i]]);
+        let s = Self {
+            mode: Mode::from_byte(b[1])?,
+            color: rgb8([b[2], b[3], b[4]]),
+            color2: rgb8([b[5], b[6], b[7]]),
+            brightness: b[8],
+            rainbow_speed: number(0),
+            rainbow_span: number(1),
+            pulse_speed: number(2),
+            fade_speed: number(3),
+            twinkle_speed: number(4),
+        };
+        let speeds = [s.rainbow_speed, s.pulse_speed, s.fade_speed, s.twinkle_speed];
+        let valid = b[0] == Self::FORMAT
+            && BRIGHTNESS_RANGE.contains(&s.brightness)
+            && RAINBOW_SPAN_RANGE.contains(&s.rainbow_span)
+            && speeds.iter().all(|v| SPEED_RANGE.contains(v));
+        valid.then_some(s)
+    }
+}
+
 const fn rgb8([r, g, b]: [u8; 3]) -> RGB8 {
     RGB8 { r, g, b }
 }
 
-/// Values at boot; they must match the initial values of `LightService`.
+/// Raised when a setting changes, for `save_task`.
+static SETTINGS_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// Values at boot if there are no saved ones.
 static SETTINGS: Mutex<CriticalSectionRawMutex, Cell<Settings>> = Mutex::new(Cell::new(Settings {
     mode: Mode::Rainbow,
     color: rgb8(INITIAL_COLOR),
@@ -230,12 +292,16 @@ static SETTINGS: Mutex<CriticalSectionRawMutex, Cell<Settings>> = Mutex::new(Cel
 }));
 
 fn update_settings(f: impl FnOnce(&mut Settings)) {
-    let s = SETTINGS.lock(|cell| {
-        let mut s = cell.get();
+    let (s, changed) = SETTINGS.lock(|cell| {
+        let before = cell.get();
+        let mut s = before;
         f(&mut s);
         cell.set(s);
-        s
+        (s, s != before)
     });
+    if changed {
+        SETTINGS_CHANGED.signal(());
+    }
     // Changing how the light looks turns it on (the sleep timer keeps running).
     update_power(Instant::now(), |p| p.on = true);
     info!("[gatt] {s:?}");
@@ -309,11 +375,118 @@ fn timer_left_secs(p: Power, now: Instant) -> u16 {
 }
 
 // ---------------------------------------------------------------------------
+// Saved settings
+// ---------------------------------------------------------------------------
+
+/// The start of the NVS partition, which nothing else uses in this firmware.
+struct SettingsFlash {
+    flash: FlashStorage<'static>,
+    start: u32,
+}
+
+impl storage::Flash for SettingsFlash {
+    type Error = FlashStorageError;
+
+    fn read(&mut self, offset: u32, slot: &mut storage::Slot) -> Result<(), Self::Error> {
+        self.flash.read_nor(self.start + offset, &mut slot.0)
+    }
+
+    fn write(&mut self, offset: u32, slot: &storage::Slot) -> Result<(), Self::Error> {
+        self.flash.write_nor(self.start + offset, &slot.0)
+    }
+
+    fn erase(&mut self, offset: u32) -> Result<(), Self::Error> {
+        let from = self.start + offset;
+        self.flash.erase(from, from + storage::SECTOR_SIZE)
+    }
+}
+
+type SettingsStore = storage::Store<SettingsFlash>;
+
+/// Load the saved settings, if any, into `SETTINGS`. Returns where to save them, `None` if that is
+/// not possible: the light works, but always boots with the default settings.
+#[inline(never)] // keeps the partition table buffer out of the main task
+fn load_settings(flash: FLASH<'static>) -> Option<SettingsStore> {
+    let mut flash = FlashStorage::new(flash);
+    let mut table = [0; partitions::PARTITION_TABLE_MAX_LEN];
+    let nvs = partitions::PartitionType::Data(partitions::DataPartitionSubType::Nvs);
+    let partition = partitions::read_partition_table(&mut flash, &mut table)
+        .and_then(|table| table.find_partition(nvs));
+    let start = match partition {
+        Ok(Some(p)) if p.len() >= storage::AREA_SIZE => p.offset(),
+        other => {
+            warn!("[save] no usable NVS partition ({other:?}), settings won't be saved");
+            return None;
+        }
+    };
+    let (store, saved) = match storage::Store::open(SettingsFlash { flash, start }) {
+        Ok(opened) => opened,
+        Err(e) => {
+            warn!("[save] can't read flash ({e:?}), settings won't be saved");
+            return None;
+        }
+    };
+    match saved.map(|b| Settings::from_bytes(&b)) {
+        Some(Some(s)) => {
+            SETTINGS.lock(|cell| cell.set(s));
+            info!("[save] loaded {s:?}");
+        }
+        Some(None) => warn!("[save] saved settings are not valid, using the defaults"),
+        None => info!("[save] no saved settings, using the defaults"),
+    }
+    Some(store)
+}
+
+/// Save the settings once they haven't changed for `SAVE_DELAY`.
+#[embassy_executor::task]
+async fn save_task(mut store: SettingsStore) {
+    let mut saved = SETTINGS.lock(Cell::get);
+    loop {
+        SETTINGS_CHANGED.wait().await;
+        // Every change starts the wait again.
+        while let Either::First(()) =
+            select(SETTINGS_CHANGED.wait(), Timer::after(SAVE_DELAY)).await
+        {}
+        let s = SETTINGS.lock(Cell::get);
+        if s == saved {
+            continue; // changed and changed back
+        }
+        // Interrupts are off while flash is written (~1 ms, ~50 ms if a sector is erased), so the
+        // LED task could not refill the RMT and the last LEDs would show garbage. The LEDs keep
+        // their colors while no frame is sent.
+        let erases = store.save_erases();
+        LED_PAUSE.store(true, Ordering::Relaxed);
+        LED_PAUSED.wait().await;
+        let start = Instant::now();
+        let result = store.save(&s.to_bytes());
+        let took = start.elapsed().as_micros();
+        LED_PAUSE.store(false, Ordering::Relaxed);
+        LED_RESUME.signal(());
+        match result {
+            Ok(()) => {
+                saved = s;
+                info!("[save] settings saved in {took} us (erased: {erases})");
+            }
+            Err(e) => {
+                warn!("[save] can't save the settings: {e:?}, trying again later");
+                SETTINGS_CHANGED.signal(());
+            }
+        }
+    }
+}
+
+/// Asks the LED task to stop between two frames. It answers with `LED_PAUSED` and waits for
+/// `LED_RESUME`.
+static LED_PAUSE: AtomicBool = AtomicBool::new(false);
+static LED_PAUSED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+static LED_RESUME: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+// ---------------------------------------------------------------------------
 // Main: hardware setup + BLE
 // ---------------------------------------------------------------------------
 
 #[esp_rtos::main]
-async fn main(_spawner: Spawner) -> ! {
+async fn main(spawner: Spawner) -> ! {
     esp_println::logger::init_logger_from_env();
     let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
     esp_alloc::heap_allocator!(size: 72 * 1024);
@@ -321,6 +494,11 @@ async fn main(_spawner: Spawner) -> ! {
     // Scheduler must run before the radio is initialized.
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
+
+    // Before the LEDs start, so they show the saved settings from the first frame.
+    if let Some(store) = load_settings(peripherals.FLASH) {
+        spawner.spawn(save_task(store).unwrap());
+    }
 
     // LEDs. The task runs on a high priority interrupt executor, not the main one shared with BLE:
     // frames longer than the RMT memory (448 pulses = 18 LEDs) are refilled from the task mid-frame,
@@ -351,7 +529,7 @@ struct Server {
 }
 
 /// Mode and color UUIDs are kept from the previous firmware so existing clients keep working.
-/// Multi-byte numbers are little-endian.
+/// Multi-byte numbers are little-endian. The initial values are replaced at boot by `publish`.
 #[gatt_service(uuid = "937312e0-2354-11eb-9f10-fbc30a62cf38")]
 struct LightService {
     #[descriptor(uuid = descriptors::CHARACTERISTIC_USER_DESCRIPTION, read, value = "Light Mode")]
@@ -408,6 +586,9 @@ async fn ble_run<C: Controller>(controller: C) -> ! {
         appearance: &appearance::light_fixtures::GENERIC_LIGHT_FIXTURES,
     }))
     .expect("GATT server init");
+    if let Err(e) = publish(&server, SETTINGS.lock(Cell::get)) {
+        warn!("[gatt] can't set the initial values: {e:?}");
+    }
 
     let host = async {
         loop {
@@ -432,6 +613,20 @@ async fn ble_run<C: Controller>(controller: C) -> ! {
 
     join(host, app).await;
     unreachable!()
+}
+
+/// Make the characteristics read as `s`.
+fn publish(server: &Server<'_>, s: Settings) -> Result<(), Error> {
+    let light = &server.light;
+    server.set(&light.mode, &(s.mode as u8))?;
+    server.set(&light.color, &[s.color.r, s.color.g, s.color.b])?;
+    server.set(&light.color2, &[s.color2.r, s.color2.g, s.color2.b])?;
+    server.set(&light.brightness, &s.brightness)?;
+    server.set(&light.rainbow_speed, &s.rainbow_speed)?;
+    server.set(&light.rainbow_span, &s.rainbow_span)?;
+    server.set(&light.pulse_speed, &s.pulse_speed)?;
+    server.set(&light.fade_speed, &s.fade_speed)?;
+    server.set(&light.twinkle_speed, &s.twinkle_speed)
 }
 
 /// Static random address derived from the chip MAC, so it is stable across reboots.
@@ -907,6 +1102,11 @@ async fn led_task(rmt: RMT<'static>, pin: GPIO33<'static>) {
             warn!("[led] write error: {e:?}");
         }
 
+        if LED_PAUSE.load(Ordering::Relaxed) {
+            LED_PAUSED.signal(());
+            LED_RESUME.wait().await;
+            ticker.reset();
+        }
         ticker.next().await;
     }
 }

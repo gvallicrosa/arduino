@@ -21,6 +21,8 @@ esp-alloc = { version = "0.11", features = ["esp32"] }
 esp-backtrace = { version = "0.20", features = ["esp32", "panic-handler", "println"] }
 esp-println = { version = "0.18", features = ["esp32", "log-04"] }
 esp-bootloader-esp-idf = { version = "0.6", features = ["esp32"] }
+# The default "critical-section" feature is needed: code in flash can't run while flash is written.
+esp-storage = { version = "0.10", features = ["esp32"] }
 esp-hal-smartled = "0.18"
 smart-leds = "0.4"
 log = "0.4"

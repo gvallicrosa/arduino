@@ -177,6 +177,7 @@ dependencies = [
  "esp-println",
  "esp-radio",
  "esp-rtos",
+ "esp-storage",
  "log",
  "smart-leds",
  "static_cell",
