@@ -46,24 +46,22 @@ cargo run --release      # build, flash and open the serial monitor
 cargo build --release    # build only
 ```
 
-### Choosing the figure
+### Setting up a light
 
-Each figure has a different number of LEDs and its own Bluetooth name, so several lights can be
-told apart. Pick one with a Cargo feature (only one at a time):
+The firmware is the same for every figure. A new light uses 5 LEDs: connect with the
+[web app](web), open *Advanced* and set the number of LEDs on the strip (up to 60, `LEDS_MAX`). The
+light saves it a couple of seconds later (`SETUP_SAVE_DELAY`).
 
-| Feature              | LEDs | Bluetooth name       |
-|----------------------|-----:|----------------------|
-| `dinosaur` (default) |   22 | `led_light_dinosaur` |
-| `duck`               |   20 | `led_light_duck`     |
-| `tanjiro`            |   18 | `led_light_tanjiro`  |
-| `banyetes`           |   16 | `led_light_banyetes` |
-| `test`               |   15 | `led_light_test`     |
+| Figure   | LEDs |
+|----------|-----:|
+| Dinosaur |   22 |
+| Duck     |   20 |
+| Tanjiro  |   18 |
+| Banyetes |   16 |
 
-```sh
-cargo run --release --no-default-features --features duck
-```
-
-Enabling two figures at once is a compile error.
+The Bluetooth name can also be set in *Advanced*, to tell several lights apart. Until then it is
+`led_light_` and the last 4 digits of the Bluetooth address (e.g. `led_light_6708`). The name is
+printed on the serial monitor at boot.
 
 ### Tuning
 
@@ -83,10 +81,11 @@ at the top of [`src/main.rs`](src/main.rs) set their boot values and limits:
 - `SAVE_DELAY`: the settings are saved once they haven't changed for this long (1 h).
 
 **Brightness limit.** Brightness is a percentage of the most the power budget allows for the
-figure, so 100 % is safe on every figure. The budget is `LED_BUDGET_MA = 350` (500 mA from USB
-minus ~150 mA for the ESP32 with BLE), assuming the worst case of every LED at full white, 60 mA
-each. With fewer LEDs the limit is higher: 100 % is 0.27 of full output on the dinosaur (22 LEDs)
-and 0.39 on the test strip (15 LEDs). Raise `LED_BUDGET_MA` if the figure has a stronger supply.
+number of LEDs, so 100 % is safe on every figure. The budget is `LED_BUDGET_MA = 350` (500 mA from
+USB minus ~150 mA for the ESP32 with BLE), assuming the worst case of every LED at full white, 60 mA
+each. With fewer LEDs the limit is higher: 100 % is 0.27 of full output with 22 LEDs, 0.39 with 15
+and all of it with 5. LEDs beyond the number set stay dark, so a number that is too low is safe too.
+Raise `LED_BUDGET_MA` if the figure has a stronger supply.
 
 LEDs are refreshed at 200 Hz (`FRAME_MS = 5`) with temporal dithering, like FastLED does: at
 low brightness each channel only has a few real levels, so the fraction is spread over successive
@@ -103,8 +102,8 @@ ESP_LOG="info,trouble_host=warn" cargo run --release
 
 ## BLE protocol
 
-The device advertises as **`led_light_<figure>`** (e.g. `led_light_dinosaur`) with one custom
-service. Writes with an invalid value are rejected with an ATT error.
+The device advertises its name, **`led_light_<code>`** until one is set (the last 4 digits of its
+Bluetooth address, e.g. `led_light_6708`), and one custom service. Writes with an invalid value are rejected with an ATT error.
 
 Service UUID: `937312e0-2354-11eb-9f10-fbc30a62cf38`
 
@@ -113,7 +112,7 @@ Service UUID: `937312e0-2354-11eb-9f10-fbc30a62cf38`
 | Mode          | `937312e0-2354-11eb-9f10-fbc30a62cf38` | u8: `0` rainbow, `1` fixed, `2` pulsating, `3` candle, `4` fade, `5` twinkle | 0-5 | `0` |
 | Color         | `987312e0-2354-11eb-9f10-fbc30a62cf38` | 3 bytes `R G B` | 0-255 each | `FF 00 00` |
 | Second color  | `9e7312e0-2354-11eb-9f10-fbc30a62cf38` | 3 bytes `R G B` | 0-255 each | `00 00 FF` |
-| Brightness    | `9a7312e0-2354-11eb-9f10-fbc30a62cf38` | u8, % of the figure's maximum | 1-100 | 25 |
+| Brightness    | `9a7312e0-2354-11eb-9f10-fbc30a62cf38` | u8, % of the maximum for the number of LEDs | 1-100 | 25 |
 | Rainbow speed | `9b7312e0-2354-11eb-9f10-fbc30a62cf38` | u16 LE, % of normal speed | 10-1000 | 100 |
 | Rainbow width | `9c7312e0-2354-11eb-9f10-fbc30a62cf38` | u16 LE, degrees of the color wheel along the strip (0 = all LEDs the same color) | 0-360 | 90 |
 | Pulse speed   | `9d7312e0-2354-11eb-9f10-fbc30a62cf38` | u16 LE, % of normal speed | 10-1000 | 100 |
@@ -121,6 +120,8 @@ Service UUID: `937312e0-2354-11eb-9f10-fbc30a62cf38`
 | Twinkle speed | `a07312e0-2354-11eb-9f10-fbc30a62cf38` | u16 LE, % of normal speed | 10-1000 | 100 |
 | Power         | `a17312e0-2354-11eb-9f10-fbc30a62cf38` | u8: `1` on, `0` off | 0-1 | `1` |
 | Sleep timer   | `a27312e0-2354-11eb-9f10-fbc30a62cf38` | u16 LE, seconds until the light turns off (0 = no timer) | 0-65535 | 0 |
+| Number of LEDs | `a37312e0-2354-11eb-9f10-fbc30a62cf38` | u8 | 1-60 | 5 |
+| Name          | `a47312e0-2354-11eb-9f10-fbc30a62cf38` | UTF-8 text, empty = back to the default | 0-22 bytes | `led_light_<code>` |
 
 Modes:
 
@@ -139,12 +140,16 @@ Modes:
   so existing clients keep working.
 - **Saved settings.** Once no setting has changed for an hour (`SAVE_DELAY`), the settings are
   saved to flash and used at the next boot; until the first save the light boots with the defaults
-  above. Unplugging it sooner loses the changes. Power and the sleep timer are not saved: the light
+  above. Unplugging it sooner loses the changes. Changing the number of LEDs saves everything after
+  2 seconds instead. Power and the sleep timer are not saved: the light
   always boots on, with no timer.
+- **Name.** It reads as the name in use, and is saved 2 seconds after a change. Scanners see a new
+  name once the client disconnects. Control characters and text that is not UTF-8 are rejected.
+  Writing it doesn't turn the light on.
 - **Power and sleep timer.** Writing a time to Sleep timer turns the light on and off again
   that many seconds later, fading out over the last minute (all of it if shorter). Writing `0`
   cancels it, turning the light off cancels it too, and reading it returns the seconds left
-  (rounded up). Writing any other setting (mode, colors, brightness, speeds, width) turns the
+  (rounded up). Writing any other setting (mode, colors, brightness, speeds, width, LEDs) turns the
   light on and leaves the timer running. Power reads `0` once the timer has run out.
 - The Color is used by every mode but rainbow; the Second color only by fade.
 - Only one central can be connected at a time, so a connection with no writes for 2 minutes
@@ -159,7 +164,7 @@ Modes:
 Use the web app in [`web/`](web) (Chrome on Android, Bluefy on iPhone). For raw testing, a
 generic BLE app such as nRF Connect works too:
 
-1. Scan and connect to `led_light_dinosaur` (or the figure's name).
+1. Scan and connect to `led_light_…` (or the name you gave it).
 2. Open the service `937312e0-…`.
 3. Write `02` to Mode for pulsating, then `00FF00` to Color for green.
 4. Write `3C00` (60) to Sleep timer: the light fades out over the next minute and turns off.
@@ -168,8 +173,9 @@ generic BLE app such as nRF Connect works too:
 ## Implementation notes
 
 - Stack: [esp-hal](https://github.com/esp-rs/esp-hal) 1.2, esp-rtos (scheduler + Embassy executor),
-  esp-radio (BLE controller), [trouble-host](https://github.com/embassy-rs/trouble) (BLE host / GATT),
-  esp-hal-smartled (WS2812B over RMT).
+  esp-radio (BLE controller), [trouble-host](https://github.com/embassy-rs/trouble) (BLE host / GATT).
+- The WS2812B frames are sent with esp-hal's RMT driver directly. esp-hal-smartled needs the number
+  of LEDs at compile time.
 - `esp-radio` is pinned to `=1.0.0-beta.1`, the only release compatible with esp-hal 1.2.
   `trouble-host` stays on 0.7 because 0.8 needs a newer `bt-hci` than esp-radio uses.
 - **ROM symbol workaround:** the ESP32 BLE blob needs three ROM functions missing from
@@ -180,16 +186,17 @@ generic BLE app such as nRF Connect works too:
 
 ### Saved settings
 
-[`src/storage.rs`](src/storage.rs) appends a 32-byte record with a checksum to the first two sectors
-(8 KB) of the NVS partition, which this firmware doesn't use for anything else. A sector is erased
+[`src/storage.rs`](src/storage.rs) appends a 32-byte record with a checksum to two flash sectors (8 KB).
+The settings use the first two of the NVS partition and the name the next two; this firmware doesn't
+use the partition for anything else. A sector is erased
 only every 128 saves, and never the one with the latest record, so losing power while saving can't
 lose the previous settings. The LED task stops between two frames while flash is written, because
 interrupts are off and it could not feed the RMT.
 
-To go back to the defaults, erase them:
+To go back to the defaults, name included, erase them:
 
 ```sh
-espflash erase-region 0x9000 0x2000
+espflash erase-region 0x9000 0x4000
 ```
 
 ## Layout

@@ -3,16 +3,6 @@ name = "color_light"
 version = "0.1.0"
 edition = "2024"
 
-[features]
-# Which figure the firmware is built for (sets the LED count).
-# Pick one with e.g. `cargo run --release --no-default-features --features duck`.
-default = ["dinosaur"]
-dinosaur = []
-duck = []
-banyetes = []
-tanjiro = []
-test = []
-
 [dependencies]
 esp-hal = { version = "~1.2", features = ["esp32", "log-04", "unstable"] }
 esp-rtos = { version = "0.4", features = ["esp32", "embassy", "esp-radio", "esp-alloc", "log-04"] }
@@ -23,7 +13,6 @@ esp-println = { version = "0.18", features = ["esp32", "log-04"] }
 esp-bootloader-esp-idf = { version = "0.6", features = ["esp32"] }
 # The default "critical-section" feature is needed: code in flash can't run while flash is written.
 esp-storage = { version = "0.10", features = ["esp32"] }
-esp-hal-smartled = "0.18"
 smart-leds = "0.4"
 log = "0.4"
 

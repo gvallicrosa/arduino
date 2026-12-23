@@ -173,7 +173,6 @@ dependencies = [
  "esp-backtrace",
  "esp-bootloader-esp-idf",
  "esp-hal",
- "esp-hal-smartled",
  "esp-println",
  "esp-radio",
  "esp-rtos",
@@ -826,19 +825,6 @@ dependencies = [
  "quote",
  "syn 2.0.119",
  "termcolor",
-]
-
-[[package]]
-name = "esp-hal-smartled"
-version = "0.18.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5315ad80e19e70920e282676e56fec5fb2115c36c9f9fbe14b154148ba761743"
-dependencies = [
- "document-features",
- "esp-hal",
- "num-traits",
- "smart-leds-trait",
- "thiserror",
 ]
 
 [[package]]

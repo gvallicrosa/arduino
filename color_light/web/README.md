@@ -26,8 +26,9 @@ python3 -m http.server -d color_light/web 8000   # then open http://localhost:80
 
 ## Behavior
 
-- Connect shows the browser's device picker, filtered to names starting with `led_light` / the
-  light's service. The title then shows which figure is connected (`led_light_duck` → *Duck light*).
+- Connect shows the browser's device picker with the lights only (found by the light's service, or a
+  name starting with `led_light` for older firmware). The title then shows the light's name;
+  `led_light_6708`, the name of a light until one is set, is shown as *Light 6708*.
 - On connect it reads the current settings from the light.
 - On/off switch and sleep timer (15 min, 30 min, 1 h, 2 h, or any number of minutes up to
   1092, about 18 h): the light fades out over the last
@@ -41,9 +42,15 @@ python3 -m http.server -d color_light/web 8000   # then open http://localhost:80
 - Sliders: brightness (always), speed and rainbow width (rainbow mode), speed (pulsating, fade
   and twinkle modes).
   Speed goes from 0.25× to 4× on a log scale. The brightness slider is quadratic so it has finer
-  steps when dim. 100 % brightness is the safe maximum for the figure (see the firmware README).
+  steps when dim. 100 % brightness is the safe maximum for the number of LEDs (see the firmware README).
+- The sleep timer is near the bottom, before *Advanced*.
+- *Advanced* (closed by default) sets the Bluetooth name and the number of LEDs on the strip, 1 to
+  60 (a new light starts with 5). The light saves them a couple of seconds after they are set. The
+  name takes up to 22 bytes (accents and emoji take 2 to 4 each) and an empty one goes back to
+  the original. The picker shows the new name once the light is disconnected; the phone or computer
+  may keep showing the old one for a while.
 - Lights with older firmware don't have these settings: the sliders, the candle, fade and
-  twinkle modes and the on/off and sleep timer card are hidden and the rest works.
+  twinkle modes, the on/off and sleep timer card and *Advanced* are hidden and the rest works.
 - Writes are sent one at a time, in the order of the last changes; while dragging the color
   picker or a slider only the latest value is sent.
 - The light drops connections after 2 minutes without changes (so a forgotten tab can't lock other
